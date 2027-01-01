@@ -1,0 +1,45 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  test:
+    runs-on: windows-latest
+    strategy:
+      matrix:
+        python-version: ["3.10", "3.13"]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Set up Python ${{ matrix.python-version }}
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+      - name: Install dependencies
+        run: python -m pip install -r requirements.txt
+      - name: Run tests
+        run: python -m unittest discover -s tests -v
+
+  build:
+    runs-on: windows-latest
+    needs: test
+    steps:
+      - uses: actions/checkout@v4
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - name: Install dependencies
+        run: python -m pip install -r requirements.txt
+      - name: Build CLI exe
+        run: python -m PyInstaller --noconfirm --clean --workpath build/cli --distpath exe "build\Landsat元数据修复工具.spec"
+      - name: Build GUI exe
+        run: python -m PyInstaller --noconfirm --clean --workpath build/gui --distpath exe "build\Landsat元数据修复工具_窗口版.spec"
+      - name: Upload artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: landsat-mtl-fixer-exe
+          path: exe/*.exe

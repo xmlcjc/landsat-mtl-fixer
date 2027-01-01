@@ -236,7 +236,7 @@ class MTLTestCase(unittest.TestCase):
         result = fix_mtl.restore_from_backup(self.mtl)
         self.assertEqual(self.mtl.read_bytes(), self.orig_bytes, "应避开已打补丁的备份")
         backups = fix_mtl.find_backups(self.mtl)
-        self.assertTrue(any(fix_mtl._backup_is_patched(b) for b in backups))
+        self.assertTrue(any(fix_mtl.backup_is_patched(b) for b in backups))
 
     def test_08_BOM与CRLF输入(self):
         text = self.mtl.read_text(encoding="utf-8").replace("\n", "\r\n")
@@ -250,6 +250,8 @@ class MTLTestCase(unittest.TestCase):
         self.assertTrue(result.backup.read_bytes().startswith(b"\xef\xbb\xbf"))
 
     def test_09_LF行尾保持与兼容模式(self):
+        # 显式构造 LF 输入，避免 git autocrlf 等行尾转换影响测试可移植性
+        self.mtl.write_bytes(self.orig_bytes.replace(b"\r\n", b"\n"))
         result = fix_mtl.repair_mtl(self.mtl, compat=True)
         raw = self.mtl.read_bytes()
         self.assertNotIn(b"\r\n", raw)
@@ -434,6 +436,172 @@ class MTLTestCase(unittest.TestCase):
         report = fix_mtl.self_check_dir(only_env)
         self.assertIn("只有 X_MTL_ENVI56.txt", report)
         self.assertIn("ENVI 打开必然失败", report)
+
+    def test_21_选择还原备份优先未打补丁(self):
+        # 没有备份时返回 (None, [])
+        self.assertEqual(fix_mtl.select_restore_backup(self.mtl), (None, []))
+
+        fix_mtl.repair_mtl(self.mtl)
+        fix_mtl.repair_mtl(self.mtl)   # 第二次备份是修复版
+        chosen, notes = fix_mtl.select_restore_backup(self.mtl)
+        self.assertIsNotNone(chosen)
+        self.assertEqual(chosen.read_bytes(), self.orig_bytes, "应选中真正原件")
+        self.assertTrue(any("未打补丁" in n for n in notes))
+
+        # 通过核心还原与 select 选择结果一致
+        result = fix_mtl.restore_from_backup(self.mtl)
+        self.assertEqual(self.mtl.read_bytes(), self.orig_bytes)
+        self.assertTrue(any("未打补丁" in n for n in result.notes))
+
+    def test_22_原生L8兼容模式多次运行后仍还原到原件(self):
+        pid = "LC08_L2SP_129043_20150104_20200910_02_T1"
+        scene = self.tmp / "L8 原生兼容"
+        mtl = write_scene(scene, pid, "LANDSAT_8", "L2SP", "L2SP", 2, True)
+        original = mtl.read_bytes()
+        first = fix_mtl.repair_mtl(mtl)   # 自动 → 兼容模式（扁平化）
+        fix_mtl.repair_mtl(mtl)
+        self.assertIn(b"L1_METADATA_FILE", mtl.read_bytes())
+        backups = fix_mtl.find_backups(mtl)
+        self.assertEqual(len(backups), 2)
+        self.assertFalse(fix_mtl.backup_is_patched(first.backup),
+                         "L8 原生原件不应被判为已打补丁")
+        flattened = [b for b in backups if b != first.backup][0]
+        self.assertTrue(fix_mtl.backup_is_patched(flattened))
+
+        result = fix_mtl.restore_from_backup(mtl)
+        self.assertEqual(mtl.read_bytes(), original, "应还原到未扁平化的 L8 原件")
+        self.assertTrue(any("未打补丁" in n for n in result.notes))
+
+        # 删除索引后退回内容启发式，仍应选中未扁平化的原件
+        (scene / fix_mtl.BACKUP_DIR_NAME / fix_mtl.INDEX_FILE_NAME).unlink()
+        chosen, _notes = fix_mtl.select_restore_backup(mtl)
+        self.assertEqual(chosen, first.backup)
+
+    def test_23_备份索引识别改产品号后的修复版(self):
+        # 最小补丁 + 改产品号：修复版 SPACECRAFT=LANDSAT_8 且产品号变 LC08，
+        # 仅凭内容启发式无法与原生 L8 区分，需靠备份索引判定
+        first = fix_mtl.repair_mtl(self.mtl, compat=False, change_product_id=True)
+        second = fix_mtl.repair_mtl(self.mtl, compat=False, change_product_id=True)
+        self.assertFalse(fix_mtl.backup_is_patched(second.backup),
+                         "内容启发式无法区分改过产品号的修复版与原生 L8")
+        index = fix_mtl._load_backup_index(self.data / fix_mtl.BACKUP_DIR_NAME)
+        self.assertTrue(index[first.backup.name]["original"])
+        self.assertFalse(index[second.backup.name]["original"])
+        chosen, _notes = fix_mtl.select_restore_backup(self.mtl)
+        self.assertEqual(chosen, first.backup)
+        result = fix_mtl.restore_from_backup(self.mtl)
+        self.assertEqual(self.mtl.read_bytes(), self.orig_bytes)
+        self.assertTrue(any("未打补丁" in n for n in result.notes))
+
+    def test_24_试运行不写任何文件(self):
+        result = fix_mtl.repair_mtl(self.mtl, dry_run=True)
+        self.assertTrue(result.success)
+        self.assertTrue(result.dry_run)
+        self.assertIsNone(result.backup)
+        self.assertIsNone(result.output)
+        self.assertIsNone(result.log_path)
+        self.assertTrue(result.changes, "试运行也应列出计划改动")
+        self.assertEqual(self.mtl.read_bytes(), self.orig_bytes, "试运行不得修改原文件")
+        self.assertFalse((self.data / fix_mtl.BACKUP_DIR_NAME).exists(),
+                         "试运行不得创建备份目录")
+        formatted = fix_mtl.format_result(result)
+        self.assertIn("试运行", formatted)
+        self.assertIn("日志：未写（试运行）", formatted)
+        self.assertNotIn("日志：None", formatted)
+        # 试运行之后正式修复仍可正常执行
+        fixed = fix_mtl.repair_mtl(self.mtl)
+        self.assertFalse(fixed.dry_run)
+        self.assertEqual(fixed.output, self.mtl)
+
+    def test_25_清理旧备份且保留原件(self):
+        for _ in range(3):
+            fix_mtl.repair_mtl(self.mtl)
+        self.assertEqual(len(fix_mtl.find_backups(self.mtl)), 3)
+        removed = fix_mtl.prune_backups(self.mtl, 1)
+        self.assertEqual(len(removed), 1)
+        self.assertEqual(len(fix_mtl.find_backups(self.mtl)), 2,
+                         "应保留最新一份备份与原件备份")
+        index = fix_mtl._load_backup_index(self.data / fix_mtl.BACKUP_DIR_NAME)
+        self.assertNotIn(removed[0].name, index, "索引中已删除备份的记录应同步清理")
+        self.assertEqual(len(index), 2)
+        chosen, _notes = fix_mtl.select_restore_backup(self.mtl)
+        self.assertEqual(chosen.read_bytes(), self.orig_bytes, "清理后仍能还原到原件")
+
+        # 通过 repair_mtl 的 keep_backups 自动清理
+        fix_mtl.repair_mtl(self.mtl, keep_backups=1)
+        self.assertEqual(len(fix_mtl.find_backups(self.mtl)), 2)
+        with self.assertRaises(fix_mtl.MTLRepairError):
+            fix_mtl.prune_backups(self.mtl, 0)
+
+    def test_26_兼容模式同名冲突写入说明与日志(self):
+        pid = "LC08_L2SP_129043_20150104_20200910_02_T1"
+        scene = self.tmp / "冲突场景"
+        scene.mkdir()
+        mtl = scene / f"{pid}_MTL.txt"
+        text = "\n".join([
+            "GROUP = LANDSAT_METADATA_FILE",
+            "  GROUP = LEVEL1_SURFACE_REFLECTANCE_PARAMETERS",
+            "    REFLECTANCE_MULT_BAND_1 = 1.0",
+            "  END_GROUP = LEVEL1_SURFACE_REFLECTANCE_PARAMETERS",
+            "  GROUP = LEVEL2_SURFACE_REFLECTANCE_PARAMETERS",
+            '    SPACECRAFT_ID = "LANDSAT_8"',
+            f'    LANDSAT_PRODUCT_ID = "{pid}"',
+            "    REFLECTANCE_MULT_BAND_1 = 2.0",
+            "  END_GROUP = LEVEL2_SURFACE_REFLECTANCE_PARAMETERS",
+            "END_GROUP = LANDSAT_METADATA_FILE",
+            "END",
+        ]) + "\n"
+        mtl.write_text(text, encoding="utf-8")
+        result = fix_mtl.repair_mtl(mtl, compat=True)
+        joined = " ".join(result.notes)
+        self.assertIn("同名冲突字段", joined)
+        self.assertIn("REFLECTANCE_MULT_BAND_1", joined)
+        out = mtl.read_text(encoding="utf-8")
+        self.assertIn("REFLECTANCE_MULT_BAND_1 = 1.0", out)
+        self.assertNotIn("REFLECTANCE_MULT_BAND_1 = 2.0", out)
+        log = (scene / fix_mtl.BACKUP_DIR_NAME / fix_mtl.LOG_FILE_NAME).read_text(encoding="utf-8")
+        self.assertIn("同名冲突字段", log)
+        self.assertIn("重复且取值不同", log)
+
+    def test_27_非法keep_backups在写入前拦截(self):
+        with self.assertRaises(fix_mtl.MTLRepairError) as ctx:
+            fix_mtl.repair_mtl(self.mtl, keep_backups=0)
+        self.assertIn("不小于 1", str(ctx.exception))
+        self.assertEqual(self.mtl.read_bytes(), self.orig_bytes, "参数非法时不得修改原文件")
+        self.assertFalse((self.data / fix_mtl.BACKUP_DIR_NAME).exists(),
+                         "参数非法时不得创建备份目录")
+
+        with self.assertRaises(fix_mtl.MTLRepairError) as ctx:
+            fix_mtl.repair_mtl(self.mtl, dry_run=True, keep_backups=2)
+        self.assertIn("不能同时使用", str(ctx.exception))
+        self.assertEqual(self.mtl.read_bytes(), self.orig_bytes)
+
+    def test_28_ENVI56与标准MTL备份命名空间隔离(self):
+        scene = self.tmp / "留档场景"
+        scene.mkdir()
+        env = scene / "X_MTL_ENVI56.txt"
+        shutil.copy2(self.mtl, env)
+        standard = scene / "X_MTL.txt"
+
+        # 对 ENVI56 留档文件执行默认修复：生成标准 MTL，备份记在 ENVI56 命名空间
+        result = fix_mtl.repair_mtl(env)
+        self.assertEqual(result.output, standard)
+        self.assertTrue(result.backup.name.startswith("X_ENVI56_MTL_原始备份_"),
+                        result.backup.name)
+        self.assertEqual(fix_mtl.find_backups(standard), [],
+                         "标准 MTL 不应看到 ENVI56 的备份")
+        chosen, _notes = fix_mtl.select_restore_backup(standard)
+        self.assertIsNone(chosen)
+        chosen_env, _notes = fix_mtl.select_restore_backup(env)
+        self.assertEqual(chosen_env, result.backup)
+
+        # 标准 MTL 修复后只使用自己的备份命名空间
+        standard_before = standard.read_bytes()
+        res2 = fix_mtl.repair_mtl(standard)
+        self.assertTrue(res2.backup.name.startswith("X_MTL_原始备份_"), res2.backup.name)
+        chosen2, _notes = fix_mtl.select_restore_backup(standard)
+        self.assertEqual(chosen2, res2.backup)
+        self.assertEqual(chosen2.read_bytes(), standard_before)
 
 
 if __name__ == "__main__":

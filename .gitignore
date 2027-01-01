@@ -9,3 +9,6 @@ build/gui/
 # 临时文件
 *.tmp
 ~$*
+
+# 本地打包产物（免安装 zip / Release 附件副本）
+dist/

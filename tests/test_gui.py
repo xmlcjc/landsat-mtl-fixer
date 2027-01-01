@@ -264,6 +264,7 @@ class GuiSmokeTest(unittest.TestCase):
             self.assertIn("模式", app.output.get("1.0", "end"))
             self.assertTrue((scene / mtl.name).is_file())
             self.assertTrue((scene / gui_mtl.fix_mtl.BACKUP_DIR_NAME).is_dir())
+            self.assertEqual(app._last_outputs, [mtl], "输出路径应由主线程从队列收集")
 
     def test_10_修复失败横幅与自动展开(self):
         app, root = self.app, self.root
@@ -381,6 +382,152 @@ class GuiSmokeTest(unittest.TestCase):
         root.update()
         self.assertGreater(app.body_card.winfo_height(), empty_height)
         self.assertGreaterEqual(app.list_canvas.winfo_height(), 1)
+
+    def test_19_还原使用未打补丁的备份(self):
+        from unittest import mock
+
+        app, root = self.app, self.root
+        with tempfile.TemporaryDirectory() as tmp:
+            scene = Path(tmp) / SAMPLE.stem.replace("_MTL", "")
+            scene.mkdir()
+            for tif in SAMPLE.parent.glob("*.TIF"):
+                shutil.copy2(tif, scene / tif.name)
+            mtl = scene / SAMPLE.name
+            shutil.copy2(SAMPLE, mtl)
+            original = mtl.read_bytes()
+            app.add_files([mtl])
+            root.update()
+
+            # 连续修复两次：第二次备份内容已是修复版
+            for _ in range(2):
+                app.run_repair()
+                self._wait_idle()
+            self.assertNotEqual(mtl.read_bytes(), original)
+
+            with mock.patch.object(gui_mtl.messagebox, "askyesno", return_value=True):
+                app.restore()
+            root.update()
+            self.assertEqual(mtl.read_bytes(), original,
+                             "GUI 还原必须回到真正原件，而不是最新一份修复版备份")
+            self.assertIn("已还原", app.summary_var.get())
+
+    def test_20_忙碌时关闭窗口不销毁(self):
+        app, root = self.app, self.root
+        app._busy = True
+        app._on_close()
+        root.update()
+        self.assertTrue(root.winfo_exists(), "处理中点击关闭不应销毁窗口")
+        self.assertIn("正在处理", app.summary_var.get())
+        app._busy = False
+        # 空闲时正常关闭并销毁
+        app._on_close()
+        with self.assertRaises(tk.TclError):
+            root.winfo_exists()
+
+    def test_21_非MTL文件过滤与重复加入去重(self):
+        app, root = self.app, self.root
+        with tempfile.TemporaryDirectory() as tmp:
+            other = Path(tmp) / "notes.txt"
+            other.write_text("not a mtl", encoding="utf-8")
+            app.add_files([other])
+            root.update()
+            self.assertEqual(app.files, [])
+            self.assertEqual(app.banner.winfo_manager(), "pack")
+            self.assertIn("没有可加入的文件", app.banner_title.cget("text"))
+
+            app.add_files([SAMPLE])
+            root.update()
+            self.assertEqual(len(app.files), 1)
+            self.assertFalse(app.banner.winfo_manager(), "加入有效文件后旧错误横幅应隐藏")
+            app.add_files([SAMPLE])
+            root.update()
+            self.assertEqual(len(app.files), 1, "同一文件重复加入应被去重")
+            self.assertIn("已在列表中", app.summary_var.get())
+
+            # 清空列表后错误横幅同样应隐藏
+            app.add_files([other])
+            root.update()
+            self.assertEqual(app.banner.winfo_manager(), "pack")
+            app.clear_files()
+            root.update()
+            self.assertFalse(app.banner.winfo_manager(), "清空列表后错误横幅应隐藏")
+
+    def test_22_文件描述按状态缓存(self):
+        app, root = self.app, self.root
+        app.add_files([SAMPLE])
+        root.update()
+        first = app._describe_file(SAMPLE)
+        self.assertEqual(app._describe_file(SAMPLE), first)
+        self.assertTrue(app._describe_cache, "描述结果应写入缓存")
+        cache_size = len(app._describe_cache)
+        # 切换模式会生成新的缓存键并重新计算文案
+        app.mode_var.set("compat")
+        self.assertEqual(app._describe_file(SAMPLE)[1], "兼容模式")
+        self.assertGreater(len(app._describe_cache), cache_size)
+
+    def test_23_多文件还原全部处理(self):
+        from unittest import mock
+
+        app, root = self.app, self.root
+        with tempfile.TemporaryDirectory() as tmp:
+            scenes = []
+            for idx in range(2):
+                scene = Path(tmp) / f"场景{idx}"
+                scene.mkdir()
+                for tif in SAMPLE.parent.glob("*.TIF"):
+                    shutil.copy2(tif, scene / tif.name)
+                mtl = scene / SAMPLE.name
+                shutil.copy2(SAMPLE, mtl)
+                scenes.append((mtl, mtl.read_bytes()))
+            app.add_files([mtl for mtl, _ in scenes])
+            root.update()
+            for _ in range(2):
+                app.run_repair()
+                self._wait_idle()
+            for mtl, original in scenes:
+                self.assertNotEqual(mtl.read_bytes(), original)
+
+            with mock.patch.object(gui_mtl.messagebox, "askyesno", return_value=True) as ask:
+                app.restore()
+            root.update()
+            self.assertEqual(ask.call_count, 1, "多个文件应合并为一次确认")
+            for mtl, original in scenes:
+                self.assertEqual(mtl.read_bytes(), original, f"{mtl} 应还原到原件")
+            self.assertIn("已还原：2 个文件", app.summary_var.get())
+
+    def test_24_还原时无备份文件被跳过(self):
+        from unittest import mock
+
+        app, root = self.app, self.root
+        with tempfile.TemporaryDirectory() as tmp:
+            scene = Path(tmp) / "已修复"
+            scene.mkdir()
+            for tif in SAMPLE.parent.glob("*.TIF"):
+                shutil.copy2(tif, scene / tif.name)
+            fixed_mtl = scene / SAMPLE.name
+            shutil.copy2(SAMPLE, fixed_mtl)
+            original = fixed_mtl.read_bytes()
+
+            other_dir = Path(tmp) / "无备份"
+            other_dir.mkdir()
+            other_mtl = other_dir / SAMPLE.name
+            shutil.copy2(SAMPLE, other_mtl)
+            other_original = other_mtl.read_bytes()
+
+            app.add_files([fixed_mtl])
+            root.update()
+            app.run_repair()
+            self._wait_idle()
+            app.add_files([other_mtl])
+            root.update()
+
+            with mock.patch.object(gui_mtl.messagebox, "askyesno", return_value=True):
+                app.restore()
+            root.update()
+            self.assertEqual(fixed_mtl.read_bytes(), original)
+            self.assertEqual(other_mtl.read_bytes(), other_original, "无备份文件不得改动")
+            self.assertIn("无备份已跳过", app.summary_var.get())
+            self.assertIn("跳过（没有备份）", app.output.get("1.0", "end"))
 
 
 if __name__ == "__main__":

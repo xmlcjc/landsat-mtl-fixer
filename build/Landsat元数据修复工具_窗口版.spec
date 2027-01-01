@@ -30,6 +30,8 @@ exe = EXE(
     a.datas,
     [],
     name='Landsat元数据修复工具_窗口版',
+    version='version_gui.txt',
+    icon='app.ico',
     debug=False,
     bootloader_ignore_signals=False,
     strip=False,

@@ -31,6 +31,7 @@ from __future__ import annotations
 import argparse
 import datetime as _dt
 import hashlib
+import json
 import os
 import re
 import shutil
@@ -40,8 +41,10 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 APP_NAME = "Landsat 元数据修复工具"
+APP_VERSION = "2.2"
 BACKUP_DIR_NAME = "_MTL_原始备份"
 LOG_FILE_NAME = "修复日志.txt"
+INDEX_FILE_NAME = "备份索引.jsonl"
 OUTPUT_SUFFIX = "_MTL_ENVI56.txt"
 ENVI_TARGET_NAME = "LANDSAT_8"
 SOURCE_NAME = "LANDSAT_9"
@@ -97,6 +100,7 @@ class RepairResult:
     message: str = ""
     log_path: Path | None = None
     mode_reason: str = ""
+    dry_run: bool = False
 
 
 # ----------------------------------------------------------------------------
@@ -120,8 +124,47 @@ def output_name_for(filename: str, envi56: bool = False) -> str:
     return base + "_MTL" + ext
 
 
+def backup_base_name(filename: str) -> str:
+    """备份命名使用的基名：ENVI56 留档文件与标准 *_MTL.txt 使用不同命名空间。"""
+    base = source_base_name(filename)
+    if re.search(r"_MTL_ENVI56\.(?:txt|mtl)$", filename, re.I):
+        return base + "_ENVI56"
+    return base
+
+
 def backup_dir_for(source: Path) -> Path:
     return source.parent / BACKUP_DIR_NAME
+
+
+def is_mtl_filename(name: str) -> bool:
+    """文件名是否符合 MTL 命名（*_MTL.txt / *_MTL.MTL / *_MTL_ENVI56.txt）。"""
+    low = Path(name).name.lower()
+    return (low.endswith("_mtl.txt") or low.endswith("_mtl.mtl")
+            or low.endswith("_mtl_envi56.txt"))
+
+
+def expand_mtl_paths(raw_paths, recursive: bool = False) -> list[Path]:
+    """把拖入/命令行传入的路径整理成去重后的 MTL 文件列表。
+
+    目录会在其中查找 MTL（recursive=True 时递归子目录）；非 MTL 命名的文件会被忽略。
+    """
+    result: list[Path] = []
+    for raw in raw_paths:
+        path = Path(str(raw).strip().strip("{}")).expanduser()
+        if path.is_dir():
+            iterator = path.rglob("*") if recursive else path.iterdir()
+            result.extend(sorted(p for p in iterator
+                                 if p.is_file() and is_mtl_filename(p.name)))
+        elif path.is_file() and is_mtl_filename(path.name):
+            result.append(path)
+    seen: set[str] = set()
+    unique: list[Path] = []
+    for item in result:
+        key = str(item.resolve()).lower()
+        if key not in seen:
+            seen.add(key)
+            unique.append(item)
+    return unique
 
 
 def read_source(source: Path) -> tuple[str, str]:
@@ -171,7 +214,7 @@ def create_backup(source: Path) -> Path:
     except OSError as exc:
         raise MTLRepairError(f"无法创建备份目录 {backup_dir}：{exc}") from exc
 
-    base = source_base_name(source.name)
+    base = backup_base_name(source.name)
     stamp = _dt.datetime.now().strftime("%Y%m%d_%H%M%S")
     candidate = backup_dir / f"{base}_MTL_原始备份_{stamp}.txt"
     index = 2
@@ -202,7 +245,7 @@ def find_backups(target: Path) -> list[Path]:
     directory = backup_dir_for(target)
     if not directory.is_dir():
         return []
-    base = source_base_name(target.name)
+    base = backup_base_name(target.name)
     pattern = re.compile(
         r"^" + re.escape(base) + r"_MTL_原始备份_(\d{8}_\d{6})(?:_(\d+))?\.txt$"
     )
@@ -215,13 +258,132 @@ def find_backups(target: Path) -> list[Path]:
     return found
 
 
-def _backup_is_patched(path: Path) -> bool:
-    """备份内容是否已是 LANDSAT_8（说明这份备份是“修复后”的文件，而非真正原件）。"""
+def _flattened_compat(text: str) -> bool:
+    """是否为兼容模式扁平化产物：全文件只剩一个顶层分组 L1_METADATA_FILE。"""
+    groups = []
+    for line in text.splitlines():
+        m = GROUP_RE.match(line.strip())
+        if m:
+            groups.append(m.group(1).upper())
+    return groups == ["L1_METADATA_FILE"]
+
+
+def _backup_rank(path: Path) -> int:
+    """评估备份的“原件程度”：0=未改动的原件，1=疑似最小补丁产物，2=兼容模式扁平化产物。"""
     try:
         text = path.read_text(encoding="utf-8", errors="replace")
     except OSError:
-        return False
-    return _spacecraft_state(text) == ENVI_TARGET_NAME
+        return 2
+    if _flattened_compat(text):
+        return 2
+    if _spacecraft_state(text) != ENVI_TARGET_NAME:
+        return 0
+    labels = collect_labels(text.splitlines())
+    product_id = (_first_value(labels, "LANDSAT_PRODUCT_ID")
+                  or _first_value(labels, "PRODUCT_ID"))
+    # 未扁平化但已是 LANDSAT_8：产品号仍为 LC09 时说明是 L9 的最小补丁产物；
+    # 原生 L8 景（LC08）的内容与原件一致，仍按原件对待。
+    if product_id.upper().startswith("LC09_"):
+        return 1
+    return 0
+
+
+def backup_is_patched(path: Path) -> bool:
+    """备份内容是否已不是原件（已被兼容模式扁平化，或已是 L9 最小补丁产物）。"""
+    return _backup_rank(path) > 0
+
+
+_backup_is_patched = backup_is_patched
+
+
+def _load_backup_index(backup_dir: Path) -> dict[str, dict]:
+    """读取备份索引（jsonl）；文件不存在或损坏时返回空字典。"""
+    index: dict[str, dict] = {}
+    path = backup_dir / INDEX_FILE_NAME
+    try:
+        with path.open("r", encoding="utf-8") as f:
+            for line in f:
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    item = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                if isinstance(item, dict) and isinstance(item.get("backup"), str):
+                    index[item["backup"]] = item
+    except OSError:
+        pass
+    return index
+
+
+def _record_backup_index(backup_dir: Path, entry: dict) -> None:
+    """追加一条备份索引记录；写入失败不影响修复主流程。"""
+    try:
+        backup_dir.mkdir(parents=True, exist_ok=True)
+        with (backup_dir / INDEX_FILE_NAME).open("a", encoding="utf-8", newline="\n") as f:
+            f.write(json.dumps(entry, ensure_ascii=False) + "\n")
+    except OSError:
+        pass
+
+
+def _rewrite_backup_index(backup_dir: Path, drop_names: set[str]) -> None:
+    """清理备份索引中已删除备份的记录；失败不影响主流程。"""
+    path = backup_dir / INDEX_FILE_NAME
+    if not path.is_file() or not drop_names:
+        return
+    try:
+        kept_lines: list[str] = []
+        for line in path.read_text(encoding="utf-8").splitlines():
+            text = line.strip()
+            if not text:
+                continue
+            try:
+                item = json.loads(text)
+            except json.JSONDecodeError:
+                continue
+            if isinstance(item, dict) and item.get("backup") in drop_names:
+                continue
+            kept_lines.append(text)
+        tmp = path.with_name(path.name + f".tmp-{os.getpid()}")
+        tmp.write_text("\n".join(kept_lines) + ("\n" if kept_lines else ""), encoding="utf-8")
+        os.replace(tmp, path)
+    except OSError:
+        pass
+
+
+def _backup_origin_score(path: Path, index: dict[str, dict]) -> int:
+    """还原选择打分（越小越像原件）：优先用索引记录，旧备份退回内容启发式。"""
+    info = index.get(path.name)
+    if isinstance(info, dict) and isinstance(info.get("original"), bool):
+        return 0 if info["original"] else 2
+    return _backup_rank(path)
+
+
+def select_restore_backup(target: Path) -> tuple[Path | None, list[str]]:
+    """为 target 选择应还原的备份，返回 (备份路径, 说明列表)；没有备份时返回 (None, [])。
+
+    原地替换模式下，后续备份可能是“已修复”的内容；这里优先选最新一份
+    “未打过补丁”的备份（索引记录优先，旧目录退回内容特征判断），才能还原到真正的原件。
+    CLI 与窗口版共用此逻辑。
+    """
+    target = Path(target)
+    backups = find_backups(target)
+    if not backups:
+        return None, []
+    notes: list[str] = []
+    index = _load_backup_index(backup_dir_for(target))
+    scored = [(b, _backup_origin_score(b, index)) for b in backups]
+    best_score = min(score for _, score in scored)
+    chosen = next(b for b, score in scored if score == best_score)
+    if chosen != backups[0]:
+        if best_score == 0:
+            notes.append("最新备份已是修复版，已自动选用最近一份未打补丁的备份")
+        else:
+            notes.append("未找到未打过补丁的备份，已选用最接近原件的一份备份")
+    elif best_score >= 1:
+        notes.append("未找到未打过补丁的备份，将使用最新备份")
+    return chosen, notes
 
 
 def restore_from_backup(target: Path, backup_path: Path | None = None,
@@ -229,22 +391,14 @@ def restore_from_backup(target: Path, backup_path: Path | None = None,
     """把备份以原文件名写回 target（原子替换）；写回前把当前文件再存一份。"""
     target = Path(target)
     result = RepairResult(source=target)
-    backups = find_backups(target)
     if backup_path is None:
-        if not backups:
+        chosen, notes = select_restore_backup(target)
+        if chosen is None:
             raise MTLRepairError(
                 f"未找到 {target.name} 的备份。备份目录：{backup_dir_for(target)}"
             )
-        # 原地替换模式下，后续备份可能是“已修复”的内容；
-        # 优先选最新一份“未打过补丁”的备份，才能还原到真正的原件。
-        originals = [b for b in backups if not _backup_is_patched(b)]
-        if originals:
-            backup_path = originals[0]
-            if backup_path != backups[0]:
-                result.notes.append("最新备份已是修复版，已自动选用最近一份未打补丁的备份")
-        else:
-            backup_path = backups[0]
-            result.notes.append("未找到未打过补丁的备份，将使用最新备份")
+        backup_path = chosen
+        result.notes.extend(notes)
     backup_path = Path(backup_path)
     if not backup_path.is_file():
         raise MTLRepairError(f"备份文件不存在：{backup_path}")
@@ -255,7 +409,7 @@ def restore_from_backup(target: Path, backup_path: Path | None = None,
     safety = None
     if target.exists():
         stamp = _dt.datetime.now().strftime("%Y%m%d_%H%M%S")
-        base = source_base_name(target.name)
+        base = backup_base_name(target.name)
         safety = backup_dir / f"{base}_MTL_还原前_{stamp}.txt"
         n = 2
         while safety.exists():
@@ -295,6 +449,35 @@ def restore_from_backup(target: Path, backup_path: Path | None = None,
         lines.append("  原文件已被覆盖：是（已按原文件名写回，可用于 ENVI 标准命名识别）")
         result.log_path = append_log(backup_dir, "\n".join(lines))
     return result
+
+
+def prune_backups(target: Path, keep: int) -> list[Path]:
+    """只保留最新的 keep 份备份，并始终保留最近一份未打补丁的原件备份。
+
+    返回被删除的备份路径列表；keep < 1 抛 MTLRepairError。
+    """
+    if keep < 1:
+        raise MTLRepairError("--keep-backups 必须是不小于 1 的整数")
+    target = Path(target)
+    backups = find_backups(target)
+    if len(backups) <= keep:
+        return []
+    chosen, _notes = select_restore_backup(target)
+    keep_set = set(backups[:keep])
+    if chosen is not None:
+        keep_set.add(chosen)
+    removed: list[Path] = []
+    for backup in backups:
+        if backup in keep_set:
+            continue
+        try:
+            backup.unlink()
+            removed.append(backup)
+        except OSError:
+            pass
+    if removed:
+        _rewrite_backup_index(backup_dir_for(target), {p.name for p in removed})
+    return removed
 
 
 # ----------------------------------------------------------------------------
@@ -347,12 +530,16 @@ def _label_of(line: str) -> re.Match | None:
     return LABEL_RE.match(line)
 
 
-def _spacecraft_state(text: str) -> str:
+def spacecraft_state(text: str) -> str:
     """返回 SPACECRAFT_ID 的值（去引号大写），找不到返回空串。"""
     m = re.search(r"^[ \t]*SPACECRAFT_ID[ \t]*=[ \t]*(.+)$", text, re.M | re.I)
     if not m:
         return ""
     return m.group(1).strip().strip('"').strip("'").upper()
+
+
+# 兼容旧调用名（内部与旧测试仍可用）
+_spacecraft_state = spacecraft_state
 
 
 def _line_ending(line: str) -> str:
@@ -411,12 +598,17 @@ def _compat_keep(key: str) -> bool:
     return any(k.startswith(p) for p in COMPAT_PREFIXES)
 
 
-def build_compat_lines(lines: list[str]) -> tuple[list[str], list[str], list[str]]:
-    """扁平化成 Collection 1 风格结构。返回 (新行, 删除字段, 保留字段)。"""
+def build_compat_lines(lines: list[str]) -> tuple[list[str], list[str], list[str], list[tuple[str, str, str]]]:
+    """扁平化成 Collection 1 风格结构。
+
+    返回 (新行, 删除/合并字段, 保留字段, 同名冲突列表)；冲突项为
+    (字段名, 保留值, 被忽略值)，取值规则保持“首次出现的值优先”。
+    """
     kept: list[tuple[str, str]] = []
     kept_keys: list[str] = []
     dropped: list[str] = []
-    seen: set[str] = set()
+    conflicts: list[tuple[str, str, str]] = []
+    seen: dict[str, str] = {}
     for key, value in collect_labels(lines):
         k_up = key.upper()
         if k_up in {"GROUP", "END_GROUP"}:
@@ -425,9 +617,14 @@ def build_compat_lines(lines: list[str]) -> tuple[list[str], list[str], list[str
             dropped.append(key)
             continue
         if k_up in seen:
-            dropped.append(key + "（重复）")
+            current = value.strip()
+            if current != seen[k_up]:
+                conflicts.append((key, seen[k_up], current))
+                dropped.append(f"{key}（重复且取值不同，保留首次出现的值）")
+            else:
+                dropped.append(key + "（重复）")
             continue
-        seen.add(k_up)
+        seen[k_up] = value.strip()
         kept.append((key, value))
         kept_keys.append(key)
 
@@ -439,7 +636,7 @@ def build_compat_lines(lines: list[str]) -> tuple[list[str], list[str], list[str
         new_lines.append(f"  {key} = {value}")
     new_lines.append("END_GROUP = L1_METADATA_FILE")
     new_lines.append("END")
-    return new_lines, dropped, kept_keys
+    return new_lines, dropped, kept_keys, conflicts
 
 
 # ----------------------------------------------------------------------------
@@ -494,12 +691,16 @@ def decide_compat(labels: list[tuple[str, str]]) -> tuple[bool, str]:
 
 def repair_mtl(source: str | Path, compat: bool | None = None,
                change_product_id: bool = False,
-               envi56: bool = False) -> RepairResult:
+               envi56: bool = False,
+               dry_run: bool = False,
+               keep_backups: int | None = None) -> RepairResult:
     """修复单个 MTL 文件。
 
     默认在备份后原地覆盖同名的 *_MTL.txt，保证 ENVI 仍按标准命名识别。
     compat=None 时按产品类型自动选择；True/False 为强制模式。
     envi56=True 时另存为 *_MTL_ENVI56.txt（ENVI 无法识别此命名，仅作留档）。
+    dry_run=True 时只计算改动与输出校验结果，不备份、不写文件、不写日志。
+    keep_backups=N 时修复成功后只保留最新 N 份备份（始终保留原件备份）。
     失败抛 MTLRepairError，绝不写出半成品。
     """
     src = Path(source).expanduser()
@@ -509,6 +710,11 @@ def repair_mtl(source: str | Path, compat: bool | None = None,
         raise MTLRepairError(f"不是 MTL 文本文件：{src}")
 
     result = RepairResult(source=src)
+    if keep_backups is not None:
+        if keep_backups < 1:
+            raise MTLRepairError("--keep-backups 必须是不小于 1 的整数")
+        if dry_run:
+            raise MTLRepairError("--dry-run 与 --keep-backups 不能同时使用。")
 
     text, enc_note = read_source(src)
     if enc_note:
@@ -550,7 +756,10 @@ def repair_mtl(source: str | Path, compat: bool | None = None,
 
     if _spacecraft_state(text) == ENVI_TARGET_NAME:
         result.already_fixed = True
-        result.notes.append("看起来已是修复版（SPACECRAFT_ID 已是 LANDSAT_8），仍按要求先备份原文件")
+        result.notes.append(
+            "看起来已是修复版（SPACECRAFT_ID 已是 LANDSAT_8）"
+            + ("（试运行，未备份）" if dry_run else "，仍按要求先备份原文件")
+        )
     elif envi56 and out_path.is_file():
         try:
             existing_text = out_path.read_text(encoding="utf-8", errors="replace")
@@ -562,8 +771,18 @@ def repair_mtl(source: str | Path, compat: bool | None = None,
                 f"已存在修复版输出 {out_name}，本次按原文件重新生成（结果保持一致），仍先备份原件"
             )
 
-    # 1) 备份（任何写入之前）
-    result.backup = create_backup(src)
+    # 1) 备份（任何写入之前；试运行不备份、不写索引）
+    if not dry_run:
+        is_first_backup = not find_backups(src)
+        result.backup = create_backup(src)
+        _record_backup_index(backup_dir_for(src), {
+            "backup": result.backup.name,
+            "target": src.name,
+            "original": is_first_backup,
+            "already_fixed": result.already_fixed,
+            "mode": "compat" if compat else "minimal",
+            "time": _dt.datetime.now().isoformat(timespec="seconds"),
+        })
 
     # 2) 波段文件存在性检查（只警告，不擅自改名）
     result.missing_band_files = check_band_files(src, labels_before)
@@ -582,9 +801,17 @@ def repair_mtl(source: str | Path, compat: bool | None = None,
 
     # 4) 兼容模式（可选）
     if compat:
-        lines, dropped, kept = build_compat_lines(lines)
+        lines, dropped, kept, conflicts = build_compat_lines(lines)
         result.removed = dropped
         result.notes.append(f"兼容模式：保留 {len(kept)} 个字段，删除/合并 {len(dropped)} 个字段")
+        if conflicts:
+            brief = "；".join(
+                f"{key}: 保留 {old[:40]} / 忽略 {new[:40]}"
+                for key, old, new in conflicts[:5]
+            )
+            result.notes.append(
+                f"兼容模式发现 {len(conflicts)} 个同名冲突字段（保留首次出现的值）：{brief}"
+            )
 
     output_text = newline.join(lines) + newline
     out_lines = output_text.splitlines()
@@ -594,6 +821,14 @@ def repair_mtl(source: str | Path, compat: bool | None = None,
             "生成的 ODL 结构校验未通过，已终止且未写出文件。\n  - "
             + "\n  - ".join(out_problems[:8])
         )
+
+    if dry_run:
+        result.dry_run = True
+        result.output = None
+        result.notes.append("试运行：未创建备份、未写入文件，也未写修复日志")
+        result.success = True
+        result.message = "试运行完成（未写入）"
+        return result
 
     # 5) 原子写入（原地替换时先写临时文件，失败则原文件保持不动）
     tmp = src.parent / f".{out_name}.tmp-{os.getpid()}"
@@ -613,6 +848,13 @@ def repair_mtl(source: str | Path, compat: bool | None = None,
         result.notes.append(f"已另存为 {out_name}，原 MTL 未改动")
     else:
         result.notes.append("已原地覆盖原 *_MTL.txt（备份可用于还原）")
+
+    if keep_backups is not None:
+        removed_backups = prune_backups(src, keep_backups)
+        if removed_backups:
+            result.notes.append(
+                f"已清理 {len(removed_backups)} 份较旧备份（保留最新 {keep_backups} 份与原件备份）"
+            )
 
     # 6) 日志
     backup_dir = backup_dir_for(src)
@@ -670,8 +912,9 @@ def self_check_dir(target: str | Path) -> str:
     out = [f"【自检】{d}"]
     out.append(f"  原名 MTL（ENVI 可识别）：{len(originals)} 个")
     for p in originals:
-        state = _spacecraft_state(read_source(p)[0]) or "未找到 SPACECRAFT_ID"
-        missing = check_band_files(p, collect_labels(read_source(p)[0].splitlines()))
+        text, _enc = read_source(p)
+        state = _spacecraft_state(text) or "未找到 SPACECRAFT_ID"
+        missing = check_band_files(p, collect_labels(text.splitlines()))
         out.append(f"    - {p.name}  [SPACECRAFT_ID={state}] 缺失TIF {len(missing)} 个")
     out.append(f"  ENVI56 版本（ENVI 无法识别）：{len(envies)} 个")
     for p in envies:
@@ -706,11 +949,15 @@ def self_check_dir(target: str | Path) -> str:
 # 诊断模式
 # ----------------------------------------------------------------------------
 
-def _first_value(labels: list[tuple[str, str]], key: str) -> str:
+def first_value(labels: list[tuple[str, str]], key: str) -> str:
+    """按字段名（忽略大小写）取第一个值并去掉引号。"""
     for k, v in labels:
         if k.upper() == key.upper():
             return v.strip().strip('"').strip("'")
     return ""
+
+
+_first_value = first_value
 
 
 def diagnose_mtl(source: str | Path) -> str:
@@ -1003,6 +1250,8 @@ def make_envi_headers(target: str | Path, overwrite: bool = False) -> list[str]:
 
 def format_result(result: RepairResult) -> str:
     out = [f"【文件】{result.source}"]
+    if result.dry_run:
+        out.append("  [试运行] 未创建备份、未写入文件（去掉 --dry-run 后才会真正写入）")
     if result.backup:
         out.append(f"  原始备份 -> {result.backup}")
     if result.output:
@@ -1020,7 +1269,10 @@ def format_result(result: RepairResult) -> str:
         out.append(f"  说明：{note}")
     for warning in result.warnings:
         out.append("  警告：" + warning.replace("\n", "\n          "))
-    out.append(f"  日志：{result.log_path}")
+    if result.dry_run:
+        out.append("  日志：未写（试运行）")
+    elif result.log_path:
+        out.append(f"  日志：{result.log_path}")
     return "\n".join(out)
 
 
@@ -1035,16 +1287,55 @@ def _maybe_pause() -> None:
         pass
 
 
+def _validate_cli_args(args: argparse.Namespace) -> str | None:
+    """检查互斥/依赖参数组合，返回中文错误说明；合法时返回 None。"""
+    if args.compat and args.minimal:
+        return "--compat 与 --minimal 不能同时使用。"
+    modes = [name for name, flag in (("--restore", args.restore),
+                                     ("--diagnose", args.diagnose),
+                                     ("--self-check", args.self_check),
+                                     ("--make-hdr", args.make_hdr)) if flag]
+    if len(modes) > 1:
+        return f"{' 与 '.join(modes)} 不能同时使用。"
+    mode = modes[0] if modes else ""
+    if args.backup and not args.restore:
+        return "--backup 只能与 --restore 一起使用。"
+    if args.hdr_overwrite and not args.make_hdr:
+        return "--hdr-overwrite 只能与 --make-hdr 一起使用。"
+    repair_only = [name for name, flag in (
+        ("--compat", args.compat),
+        ("--minimal", args.minimal),
+        ("--envi56", args.envi56),
+        ("--change-product-id", args.change_product_id),
+        ("--dry-run", getattr(args, "dry_run", False)),
+        ("--keep-backups", getattr(args, "keep_backups", None) is not None),
+    ) if flag]
+    if mode and repair_only:
+        return f"{'、'.join(repair_only)} 不能与 {mode} 同时使用。"
+    keep_backups = getattr(args, "keep_backups", None)
+    if keep_backups is not None:
+        if getattr(args, "dry_run", False):
+            return "--dry-run 与 --keep-backups 不能同时使用。"
+        if keep_backups < 1:
+            return "--keep-backups 必须是不小于 1 的整数。"
+    if args.recursive and mode in {"--self-check", "--make-hdr"}:
+        return f"--recursive 不能与 {mode} 同时使用。"
+    return None
+
+
 def print_usage_hint() -> None:
     print(f"{APP_NAME}\n")
     print("用法：")
-    print("  python fix_mtl.py <MTL 文件...>            # 默认：备份后原地覆盖 *_MTL.txt")
+    print("  python fix_mtl.py <MTL 文件或目录...>      # 默认：备份后原地覆盖 *_MTL.txt")
+    print("  python fix_mtl.py --recursive <目录...>    # 递归查找子目录中的 MTL")
     print("  python fix_mtl.py --envi56 <文件...>       # 另存为 *_MTL_ENVI56.txt（不动原件）")
     print("  python fix_mtl.py --compat <文件...>       # 强制兼容模式")
     print("  python fix_mtl.py --minimal <文件...>      # 强制最小补丁（只改 SPACECRAFT_ID）")
     print("  python fix_mtl.py --change-product-id ... # 同时把 LC09 产品号改为 LC08")
-    print("  python fix_mtl.py --restore <文件...>      # 从备份还原到原文件名")
-    print("  python fix_mtl.py --diagnose <文件...>     # 只诊断，不改文件")
+    print("  python fix_mtl.py --dry-run <文件或目录...> # 只预览改动，不备份不写入")
+    print("  python fix_mtl.py --keep-backups 3 <目录...> # 只保留最新 3 份备份（始终保留原件）")
+    print("  python fix_mtl.py --restore <文件或目录...> # 从备份还原到原文件名")
+    print("  python fix_mtl.py --diagnose <文件或目录...> # 只诊断，不改文件")
     print("  python fix_mtl.py --self-check <目录>      # 检查是否选错 ENVI56 文件")
     print("  python fix_mtl.py --make-hdr <目录或TIF>   # 不依赖 MTL，从 TIF 生成 .hdr")
     print("\n也可以把 MTL 文件直接拖到 修复Landsat元数据.bat 上运行。")
@@ -1079,21 +1370,42 @@ def main(argv: list[str] | None = None) -> int:
                         help="兜底方案：不依赖 MTL，为每个波段 TIF 生成 ENVI .hdr")
     parser.add_argument("--hdr-overwrite", action="store_true",
                         help="配合 --make-hdr 覆盖已存在的 .hdr")
+    parser.add_argument("--recursive", action="store_true",
+                        help="配合目录路径递归查找子目录中的 *_MTL.txt")
+    parser.add_argument("--dry-run", action="store_true",
+                        help="只预览改动/删除清单与输出校验结果，不备份、不写文件、不写日志")
+    parser.add_argument("--keep-backups", metavar="N", type=int, default=None,
+                        help="修复成功后只保留最新 N 份备份（始终保留原件备份）")
     args = parser.parse_args(argv)
 
     if not args.files:
         print_usage_hint()
         _maybe_pause()
         return 1
-    if args.compat and args.minimal:
-        print("【失败】--compat 与 --minimal 不能同时使用。")
+    error = _validate_cli_args(args)
+    if error:
+        print(f"【失败】{error}")
         _maybe_pause()
         return 1
+    if args.overwrite:
+        print("【提示】--overwrite 已过时，默认即原地覆盖，可省略该参数。")
     compat_flag: bool | None = True if args.compat else (False if args.minimal else None)
 
     exit_code = 0
+    expand_dirs = not (args.self_check or args.make_hdr)
+    work_items: list[Path] = []
     for raw in args.files:
         path = Path(raw).expanduser()
+        if expand_dirs and path.is_dir():
+            found = expand_mtl_paths([path], recursive=args.recursive)
+            if not found:
+                exit_code = 1
+                print(f"【失败】{path}\n  目录中未找到 *_MTL.txt 文件。\n")
+            work_items.extend(found)
+        else:
+            work_items.append(path)
+
+    for path in work_items:
         try:
             if args.diagnose:
                 print(diagnose_mtl(path))
@@ -1114,6 +1426,8 @@ def main(argv: list[str] | None = None) -> int:
                     compat=compat_flag,
                     change_product_id=args.change_product_id,
                     envi56=args.envi56,
+                    dry_run=args.dry_run,
+                    keep_backups=args.keep_backups,
                 )
                 print(format_result(result))
             print()

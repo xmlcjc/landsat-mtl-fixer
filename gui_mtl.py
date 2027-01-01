@@ -24,7 +24,7 @@ from tkinter import filedialog, font as tkfont, messagebox, ttk
 import fix_mtl
 
 APP_TITLE = "Landsat 元数据修复工具"
-APP_VERSION = "2.1"
+APP_VERSION = fix_mtl.APP_VERSION
 SUBTITLE = "把 Landsat 8/9 的 *_MTL.txt 拖进来，自动备份并生成 ENVI 可用元数据"
 
 # ---------------------------------------------------------------- 视觉规范
@@ -142,24 +142,9 @@ except Exception:  # pragma: no cover - 取决于本机环境
     HAS_DND = False
 
 
-def gather_mtl_paths(raw_paths) -> list[Path]:
-    """把拖入/选中的路径整理成 MTL 文件列表；目录则向下查找。"""
-    result: list[Path] = []
-    for raw in raw_paths:
-        path = Path(str(raw).strip().strip("{}"))
-        if path.is_dir():
-            for pattern in ("*_MTL.txt", "*_MTL.MTL", "*_MTL.mtl"):
-                result.extend(sorted(path.glob(pattern)))
-        elif path.is_file() and path.suffix.lower() in {".txt", ".mtl"}:
-            result.append(path)
-    seen = set()
-    unique: list[Path] = []
-    for item in result:
-        key = str(item.resolve()).lower()
-        if key not in seen:
-            seen.add(key)
-            unique.append(item)
-    return unique
+def gather_mtl_paths(raw_paths, recursive: bool = False) -> list[Path]:
+    """把拖入/选中的路径整理成 MTL 文件列表；目录则查找其中的 MTL（非 MTL 文件忽略）。"""
+    return fix_mtl.expand_mtl_paths(raw_paths, recursive=recursive)
 
 
 class RoundedCard(tk.Canvas):
@@ -216,6 +201,7 @@ class MTLApp:
         self._fitting_result = False
         self._fitting_body = False
         self._actions_narrow = False
+        self._describe_cache: dict[tuple, tuple[str, str, bool]] = {}
         self.ui_scale = self._detect_scale()
 
         self.font_family = self._pick_font(root)
@@ -695,11 +681,20 @@ class MTLApp:
                               "请拖入 *_MTL.txt 或包含它的影像文件夹。")
             self._set_summary("warning", "等待加入文件")
             return
+        self._hide_banner()
+        existing = {str(p.resolve()).lower() for p in self.files}
+        added = 0
         for path in found:
-            if path not in self.files:
+            key = str(path.resolve()).lower()
+            if key not in existing:
+                existing.add(key)
                 self.files.append(path)
+                added += 1
         self._refresh_rows()
-        self._set_summary("neutral", f"已加入 {len(self.files)} 个文件，可以开始修复。")
+        if added:
+            self._set_summary("neutral", f"已加入 {len(self.files)} 个文件，可以开始修复。")
+        else:
+            self._set_summary("neutral", f"文件已在列表中（共 {len(self.files)} 个）。")
 
     def choose_files(self) -> None:
         chosen = filedialog.askopenfilenames(
@@ -714,6 +709,8 @@ class MTLApp:
         if self._busy:
             return
         self.files.clear()
+        self._describe_cache.clear()
+        self._hide_banner()
         self._refresh_rows()
         self._set_summary("neutral", "尚未开始")
 
@@ -864,26 +861,39 @@ class MTLApp:
                         sub.configure(bg=tone)
 
     def _describe_file(self, path: Path) -> tuple[str, str, bool]:
-        """返回 (景号, 模式文案, 是否已是修复版)。"""
+        """返回 (景号, 模式文案, 是否已是修复版)；按文件状态缓存，避免切换模式时重复读盘。"""
+        mode = self.mode_var.get()
+        cache_key = None
+        try:
+            stat = path.stat()
+            cache_key = (str(path), stat.st_mtime_ns, stat.st_size, mode)
+            cached = self._describe_cache.get(cache_key)
+            if cached is not None:
+                return cached
+        except OSError:
+            pass
         try:
             text, _ = fix_mtl.read_source(path)
             labels = fix_mtl.collect_labels(text.splitlines())
-            scene = (fix_mtl._first_value(labels, "LANDSAT_PRODUCT_ID")
-                     or fix_mtl._first_value(labels, "PRODUCT_ID")
+            scene = (fix_mtl.first_value(labels, "LANDSAT_PRODUCT_ID")
+                     or fix_mtl.first_value(labels, "PRODUCT_ID")
                      or re.sub(r"_MTL$", "", path.stem))
-            fixed = fix_mtl._spacecraft_state(text) == fix_mtl.ENVI_TARGET_NAME
-            if self.mode_var.get() == "compat":
-                mode = "兼容模式"
-            elif self.mode_var.get() == "minimal":
-                mode = "最小补丁"
+            fixed = fix_mtl.spacecraft_state(text) == fix_mtl.ENVI_TARGET_NAME
+            if mode == "compat":
+                mode_text = "兼容模式"
+            elif mode == "minimal":
+                mode_text = "最小补丁"
             else:
                 compat, _reason = fix_mtl.decide_compat(labels)
-                mode = "兼容模式" if compat else "最小补丁"
+                mode_text = "兼容模式" if compat else "最小补丁"
         except Exception:
             scene = re.sub(r"_MTL$", "", path.stem)
-            mode = "待检查"
+            mode_text = "待检查"
             fixed = False
-        return scene, mode, fixed
+        result = (scene, mode_text, fixed)
+        if cache_key is not None:
+            self._describe_cache[cache_key] = result
+        return result
 
     # ------------------------------------------------------------- 状态提示
     def _set_summary(self, kind: str, text: str) -> None:
@@ -1098,8 +1108,6 @@ class MTLApp:
                                             change_product_id=product, envi56=envi56)
                 if result.warnings:
                     warned += 1
-                if result.output:
-                    self._last_outputs.append(result.output)
                 ok += 1
                 level = "警告" if result.warnings else "信息"
                 self._queue.put(("log", fix_mtl.format_result(result), level))
@@ -1126,7 +1134,9 @@ class MTLApp:
                 elif kind == "log":
                     self._log(item[1], item[2], item[3] if len(item) > 3 else "")
                 elif kind == "ok":
-                    pass
+                    result = item[1]
+                    if result.output:
+                        self._last_outputs.append(result.output)
                 elif kind == "err":
                     self._show_banner("danger", "有文件处理失败",
                                       "展开明细查看原因，或先运行“诊断”。")
@@ -1239,40 +1249,76 @@ class MTLApp:
     def restore(self) -> None:
         if self._busy:
             return
-        target = self.files[0] if self.files else None
-        if target is None:
-            chosen = filedialog.askopenfilename(
+        if self.files:
+            targets = list(self.files)
+        else:
+            chosen_file = filedialog.askopenfilename(
                 title="选择要还原的 MTL 文件（会使用它的备份）",
                 filetypes=[("Landsat MTL 元数据", "*_MTL.txt *_MTL.MTL"), ("所有文件", "*.*")],
             )
-            if not chosen:
+            if not chosen_file:
                 return
-            target = Path(chosen)
-        backups = fix_mtl.find_backups(target)
-        if not backups:
-            self._show_banner("warning", "没有找到备份",
-                              f"未在 {fix_mtl.backup_dir_for(target)} 找到 {target.name} 的备份。")
+            targets = [Path(chosen_file)]
+
+        plan: list[tuple[Path, Path, list[str]]] = []
+        missing: list[Path] = []
+        for target in targets:
+            chosen, notes = fix_mtl.select_restore_backup(target)
+            if chosen is None:
+                missing.append(target)
+            else:
+                plan.append((target, chosen, notes))
+        if not plan:
+            self._show_banner(
+                "warning", "没有找到备份",
+                f"未在 {fix_mtl.backup_dir_for(targets[0])} 找到所选文件的备份。")
             return
-        latest = backups[0]
+
+        lines = []
+        for target, chosen, _notes in plan[:8]:
+            lines.append(f"{target.name}\n  ← {chosen.name}")
+        if len(plan) > 8:
+            lines.append(f"…… 另有 {len(plan) - 8} 个文件")
+        extra = ""
+        if missing:
+            extra = (f"\n\n以下 {len(missing)} 个文件没有备份，将跳过：\n"
+                     + "\n".join(p.name for p in missing[:5]))
         if not messagebox.askyesno(
                 "确认还原",
-                f"将用备份覆盖：\n{target.name}\n\n备份：{latest.name}\n\n"
-                "覆盖前会先把当前文件另存到备份目录，操作可回退。"):
+                f"将用备份覆盖以下 {len(plan)} 个文件：\n\n" + "\n\n".join(lines) + extra +
+                "\n\n覆盖前会先把当前文件另存到备份目录，操作可回退。"):
             return
-        try:
-            result = fix_mtl.restore_from_backup(target, latest)
-        except fix_mtl.MTLRepairError as exc:
-            self._show_banner("danger", "还原失败", str(exc))
-            return
-        self._log(f"【已还原】{target}\n使用的备份：{latest}", "信息")
-        for note in result.notes:
-            self._log(f"说明：{note}", "信息")
-        self._set_summary("success", f"已还原：{target.name}")
-        self._show_banner("success", "还原完成", "文件名与内容已回到备份状态。")
-        self._set_details(True)
-        self._last_outputs = [target]
-        self.reveal_btn.pack(side="right", padx=(0, 12))
+
+        restored: list[Path] = []
+        failed: list[tuple[Path, str]] = []
+        for target, chosen, notes in plan:
+            try:
+                result = fix_mtl.restore_from_backup(target, chosen)
+            except fix_mtl.MTLRepairError as exc:
+                failed.append((target, str(exc)))
+                self._log(f"【还原失败】{target}\n{exc}", "错误")
+                continue
+            restored.append(target)
+            self._log(f"【已还原】{target}\n使用的备份：{chosen}", "信息")
+            for note in notes + result.notes:
+                self._log(f"说明：{note}", "信息")
+        for target in missing:
+            self._log(f"跳过（没有备份）：{target}", "警告")
+
+        if restored:
+            self._last_outputs = [restored[0]]
+            self.reveal_btn.pack(side="right", padx=(0, 12))
         self._refresh_rows()
+        self._set_details(True)
+        if failed:
+            self._set_summary("danger", f"还原完成 {len(restored)} 个，失败 {len(failed)} 个。")
+            self._show_banner("danger", "部分文件还原失败", "展开明细查看失败原因。")
+        elif missing:
+            self._set_summary("warning", f"已还原 {len(restored)} 个，另有 {len(missing)} 个无备份已跳过。")
+            self._show_banner("warning", "部分文件没有备份", "无备份的文件未改动，展开明细查看。")
+        else:
+            self._set_summary("success", f"已还原：{len(restored)} 个文件。")
+            self._show_banner("success", "还原完成", "文件名与内容已回到备份状态。")
         self._fit_result_card()
 
     # ------------------------------------------------------------ 打开目录
@@ -1395,6 +1441,10 @@ class MTLApp:
         save_settings({"geometry": geom})
 
     def _on_close(self) -> None:
+        # 处理中（后台线程写文件）不允许直接销毁窗口，避免线程被中断、残留临时文件
+        if self._busy:
+            self._set_summary("warning", "正在处理，完成后再关闭窗口。")
+            return
         for job in (self._save_job, getattr(self, "_ready_job", None)):
             if job:
                 try:
