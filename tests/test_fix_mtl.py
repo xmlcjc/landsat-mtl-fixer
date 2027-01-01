@@ -603,6 +603,14 @@ class MTLTestCase(unittest.TestCase):
         self.assertEqual(chosen2, res2.backup)
         self.assertEqual(chosen2.read_bytes(), standard_before)
 
+    def test_29_源码不使用Python310不支持的fstring写法(self):
+        # Python 3.10 不允许 f-string 表达式内含反斜杠（CI 的 3.10 任务会真实编译校验）
+        import re
+        pattern = re.compile(r'f"[^"\n]*\{[^}\n]*\\[^}\n]*\}')
+        for name in ("fix_mtl.py", "gui_mtl.py"):
+            source = (TOOL_DIR / name).read_text(encoding="utf-8")
+            self.assertIsNone(pattern.search(source), f"{name} 存在 3.10 不支持的 f-string 写法")
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

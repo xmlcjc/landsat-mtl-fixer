@@ -973,11 +973,13 @@ def diagnose_mtl(source: str | Path) -> str:
     labels = collect_labels(lines)
     problems = validate_odl(lines)
 
+    has_bom = raw[:1] == b"\xef"
+    newline_label = "CRLF" if newline == "\r\n" else ("LF" if newline == "\n" else "CR")
     out: list[str] = [
         f"【诊断】{src}",
         f"  文件大小：{len(raw)} 字节",
-        f"  编码：{'含 BOM' if raw[:1] == b'\xef' else '无 BOM'}，"
-        f"行尾：{'CRLF' if newline == chr(13) + chr(10) else ('LF' if newline == chr(10) else 'CR')}",
+        f"  编码：{'含 BOM' if has_bom else '无 BOM'}，"
+        f"行尾：{newline_label}",
     ]
     if enc_note:
         out.append(f"  编码说明：{enc_note}")
